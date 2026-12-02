@@ -64,8 +64,10 @@ their speed.
   [Signadot Operator](https://www.signadot.com/docs/installation/signadot-operator?utm_source=github&utm_medium=readme&utm_campaign=examples&utm_content=neon)
   installed.
 - The [Signadot CLI](https://www.signadot.com/docs/getting-started/installation/signadot-cli?utm_source=github&utm_medium=readme&utm_campaign=examples&utm_content=neon),
-  logged in with `signadot auth login`, and a Signadot API key from the dashboard's
-  **Settings > API Keys** page, to call the sandbox's preview URL.
+  logged in with `signadot auth login`, and a Signadot
+  [API key](https://www.signadot.com/docs/guides/admin/api-keys?utm_source=github&utm_medium=readme&utm_campaign=examples&utm_content=neon)
+  to call the sandbox's preview URL. An admin issues keys in the dashboard, under
+  **Admin > Service Accounts**.
 - A [Neon account](https://console.neon.tech/signup), a
   [Neon API key](https://neon.com/docs/manage/api-keys#create-a-personal-api-key), and the
   [`neonctl`](https://neon.com/docs/reference/neon-cli) CLI logged in with `neonctl auth`.
