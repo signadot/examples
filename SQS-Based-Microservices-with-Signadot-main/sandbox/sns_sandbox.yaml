@@ -1,10 +1,10 @@
 apiVersion: signadot.com/v1
 kind: Sandbox
-name: sns-sqs-fanout-sandbox
+name: sns-producer-sandbox
 spec:
   labels:
-    app: "sns-sqs-fanout-sandbox"
-  description: Isolated sandbox environments to enable sns to sqs fanout routing
+    group: "sqs-producer-consumer"
+  description: Forks the producer so it publishes to the SNS topic
   cluster: "@{cluster}"
   forks:
   - forkOf:
@@ -13,5 +13,5 @@ spec:
       namespace: aws-sqs-app
     customizations:
       env:
-        - name: SNS_FANOUT_PUBLISH
-          value: "true"    
+        - name: PUBLISH_TO_SNS
+          value: "true"

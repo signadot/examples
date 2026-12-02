@@ -3,12 +3,13 @@
 A producer and a consumer share one Amazon SQS queue, and Signadot sandboxes run changed versions of
 them next to the stable ones. Each message carries a routing key in its `baggage` attribute. A
 consumer that receives a message meant for another version releases it with
-`ChangeMessageVisibility` (timeout 0), so the right consumer picks it up. The demo also publishes
-through SNS fan-out, from a forked producer.
+`ChangeMessageVisibility` (timeout 0), so the right consumer picks it up. A second sandbox forks the
+producer so it publishes to an SNS topic, which delivers into the same queue, and a route group
+tests the producer and consumer forks together.
 
 > **Step-by-step tutorial:** [Testing Amazon SQS Microservices in Kubernetes](https://www.signadot.com/docs/tutorials/testing-sqs-microservices?utm_source=github&utm_medium=readme&utm_campaign=examples&utm_content=sqs)
 > explains the receive loop, how a consumer learns which routing keys are its own, and when to choose
-> a shared queue, SNS fan-out or a queue per sandbox.
+> a shared queue or a queue per sandbox subscribed to an SNS topic.
 
 ![Project architecture](./apps/frontend/public/img/project-architecture.jpg)
 
@@ -20,7 +21,7 @@ through SNS fan-out, from a forked producer.
 | `modules/pull_router/router_api.py` | Asks the Signadot Routes API which routing keys belong to this consumer, and decides whether to process or release each message. |
 | `k8s/` | The Secret, ConfigMap, Redis and the three Deployments, in the `aws-sqs-app` namespace. |
 | `sandbox/sqs_sandbox.yaml` | Forks the consumer. |
-| `sandbox/sns_sandbox.yaml` | Forks the producer and sets `SNS_FANOUT_PUBLISH`, so the fork publishes to SNS. |
+| `sandbox/sns_sandbox.yaml` | Forks the producer and sets `PUBLISH_TO_SNS`, so the fork publishes to the SNS topic instead of sending to the queue. |
 | `sandbox/sns-sqs-router-grp.yaml` | Route group that joins both sandboxes under one routing key. |
 
 ## Prerequisites
@@ -78,7 +79,7 @@ http://localhost:8080 and publish a message: with no sandboxes, the baseline con
 export CLUSTER=<your-cluster>
 signadot sandbox apply -f sandbox/sqs_sandbox.yaml --set cluster=$CLUSTER
 
-SBX_KEY=$(signadot sandbox get sqs-counsumer-sandbox -o json | jq -r .routingKey)
+SBX_KEY=$(signadot sandbox get sqs-consumer-sandbox -o json | jq -r .routingKey)
 curl -s -X POST http://localhost:8080/api/produce \
   -H 'Content-Type: application/json' \
   -H "baggage: sd-routing-key=$SBX_KEY" \
@@ -98,19 +99,21 @@ signadot sandbox apply -f sandbox/sns_sandbox.yaml --set cluster=$CLUSTER
 signadot routegroup apply -f sandbox/sns-sqs-router-grp.yaml --set cluster=$CLUSTER
 ```
 
-With `sns-sqs-fanout-sandbox` selected, the forked producer publishes to the topic and the baseline
+The topic's only subscriber is the same `sqs-signadot` queue, so the consumers behave exactly as in
+step 4. Forking the producer isn't part of the isolation pattern: it stands in for a producer change,
+here switching from sending to the queue to publishing to the topic.
+
+With `sns-producer-sandbox` selected, the forked producer publishes to the topic and the baseline
 consumer processes the message, because no consumer sandbox claims that key. With the
 `sns-sqs-router-grp` route group selected, the forked producer publishes and the forked consumer
 processes it.
-
-![SNS fan-out and SQS architecture](./apps/frontend/public/img/architecture.jpg)
 
 ## Clean up
 
 ```bash
 signadot routegroup delete sns-sqs-router-grp
-signadot sandbox delete sns-sqs-fanout-sandbox
-signadot sandbox delete sqs-counsumer-sandbox
+signadot sandbox delete sns-producer-sandbox
+signadot sandbox delete sqs-consumer-sandbox
 kubectl delete namespace aws-sqs-app
 ```
 
