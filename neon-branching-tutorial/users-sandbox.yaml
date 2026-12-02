@@ -8,6 +8,8 @@ spec:
     service: users-service
 
   resources:
+    # A Neon branch for this sandbox, from the neon-branch resource plugin:
+    # https://github.com/signadot/plugins/tree/main/neon
     - name: usersDb
       plugin: neon-branch
       params:
@@ -22,6 +24,7 @@ spec:
         name: users-service
       customizations:
         env:
+          # The forked users-service connects to the branch instead of main.
           - name: DATABASE_URL
             valueFrom:
               resource:

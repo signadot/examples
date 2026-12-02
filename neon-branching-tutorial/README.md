@@ -1,356 +1,416 @@
-# True "Branch-Based Environments": Combining Signadot Sandboxes with Neon DB Branching
+# Neon Database Branching: A Postgres Branch for Every Sandbox
 
-Ephemeral sandbox environments solve many problems for microservices teams. You can spin up an isolated copy of your service, test your changes, and tear it down. No conflicts with other developers. No waiting for a shared staging slot.
+This example gives every [Signadot](https://www.signadot.com/?utm_source=github&utm_medium=readme&utm_campaign=examples&utm_content=neon)
+sandbox its own [Neon](https://neon.com) database branch. When a sandbox starts, the
+[`neon-branch` resource plugin](https://github.com/signadot/plugins/tree/main/neon) branches the
+shared Neon database in a few seconds and gives the branch's connection string to the sandbox's
+copy of your service. The sandbox reads and writes its branch, everyone else keeps using `main`,
+and the branch is deleted with the sandbox.
 
 > **Step-by-step tutorial:** [Neon Database Branching for Every Sandbox](https://www.signadot.com/docs/tutorials/neon-database-branching?utm_source=github&utm_medium=readme&utm_campaign=examples&utm_content=neon)
 > explains how this example works and walks through every step.
 
-But here's the catch: your sandbox service still connects to the same staging database as everyone else. One developer's test writes pollute another's queries. Schema migrations break active tests. Seed data disappears mid-run. The application layer is isolated, but the data layer is not.
+```mermaid
+flowchart LR
+  client[curl] -->|users-api preview URL| fork["users-service<br/>(sandbox)"]
+  base["users-service<br/>(baseline)"] --> main[("main<br/>branch")]
+  fork -->|"DATABASE_URL from<br/>plugin output"| branch[("signadot/my-feature/…<br/>branch")]
+  main -.->|copy-on-write| branch
+  plugin["neon-branch<br/>resource plugin"] -.->|"create on sandbox start<br/>delete with the sandbox"| branch
+```
 
-This guide shows you how to fix that problem. You will combine Signadot Sandboxes with Neon's database branching to create true full-stack isolation. Every sandbox gets its own application fork and its own database branch. When the sandbox dies, the database branch dies with it.
+## When you need a database branch
 
-## What You Will Build
+A sandbox forks only the services you change, so by default it shares the baseline's database.
+That stops working when the change is to the data itself:
 
-The end-to-end system works as follows:
+| You're testing | On a shared database | On a branch |
+| --- | --- | --- |
+| A schema migration | Every service and sandbox sees it at once | Only your sandbox sees it |
+| Code that writes or deletes rows | Your test data changes other people's results | Writes land only in your branch |
+| Tests that need known seed data | Someone else changes it mid-run | The branch starts from `main`'s data |
+| Several pull requests or coding agents at once | They overwrite each other's data | Each sandbox has its own branch |
 
-1. A developer creates a Signadot Sandbox
-2. A Resource Plugin automatically creates a Neon database branch and exposes the connection string as an output
-3. The sandbox pod starts with a connection string pointing to the isolated branch
-4. The developer runs tests against isolated data
-5. The developer deletes the sandbox
-6. The Resource Plugin deletes the Neon branch automatically
+A Neon branch is a copy-on-write clone of its parent: it has `main`'s schema and rows from the
+start, takes seconds to create whatever the database's size, and stores only what changes.
 
-No shared state. No test pollution. No manual cleanup scripts.
+## How it works
 
-## How It Works
+This tutorial uses the `neon-branch` resource plugin from
+[signadot/plugins](https://github.com/signadot/plugins/tree/main/neon). When a sandbox that
+requests it starts, the plugin's create step:
 
-The architecture relies on two key technologies working together.
+1. Creates a branch named `signadot/<sandbox>/<resource>-<routing key>` from `main`, with its
+   own compute.
+2. Gets the branch's connection string for the `neondb` database.
+3. Outputs it, along with a pooled connection string, the host, and the branch's ID and name.
 
-**Neon Database Branching**: Neon uses copy-on-write storage to create instant database branches. A branch inherits all schema and data from its parent but operates independently. Writes to a branch don't affect the parent, and branches can be created or deleted in seconds with minimal storage overhead.
+The sandbox spec ([`users-sandbox.yaml`](users-sandbox.yaml)) passes the connection string to
+the forked `users-service` as `DATABASE_URL`. The service ([`app.js`](pkg/users-service/app.js))
+has no Signadot code: it connects to whatever `DATABASE_URL` names. When the sandbox is deleted,
+the plugin's delete step deletes the branch.
 
-**Signadot Resource Plugins**: Resource Plugins extend Signadot's sandbox lifecycle with custom provisioning logic. When a sandbox starts, the plugin runs a create workflow. When the sandbox terminates, the plugin runs a delete workflow. Outputs from the create workflow (like connection strings) can be injected directly into sandbox pods.
+The plugin comes in two implementations with the same parameters and outputs:
+[`plugin.yaml`](https://github.com/signadot/plugins/blob/main/neon/plugin.yaml) calls the Neon API
+from Node.js and installs nothing, and
+[`plugin-neonctl.yaml`](https://github.com/signadot/plugins/blob/main/neon/plugin-neonctl.yaml)
+runs the `neonctl` CLI. This tutorial installs the first, and
+[step 8](#8-optional-compare-the-neonctl-implementation) runs the second next to it to compare
+their speed.
 
-## Prerequisites
+## Before you begin
 
-Before you begin, ensure you have:
+- A local Kubernetes cluster that can run an image you build, such as minikube or kind, with the
+  [Signadot Operator](https://www.signadot.com/docs/installation/signadot-operator?utm_source=github&utm_medium=readme&utm_campaign=examples&utm_content=neon)
+  installed.
+- The [Signadot CLI](https://www.signadot.com/docs/getting-started/installation/signadot-cli?utm_source=github&utm_medium=readme&utm_campaign=examples&utm_content=neon),
+  logged in with `signadot auth login`, and a Signadot API key from the dashboard's
+  **Settings > API Keys** page, to call the sandbox's preview URL.
+- A [Neon account](https://console.neon.tech/signup), a
+  [Neon API key](https://neon.com/docs/manage/api-keys#create-a-personal-api-key), and the
+  [`neonctl`](https://neon.com/docs/reference/neon-cli) CLI logged in with `neonctl auth`.
+- `kubectl`, Docker, `make`, `git`, `jq` and `psql`.
 
-- `kubectl` and `minikube` installed
-- A [Neon account](https://neon.tech) with an API key
-- The `neonctl` CLI installed and authenticated
-- A [Signadot account](https://www.signadot.com/signup/?utm_source=github&utm_medium=readme&utm_campaign=examples&utm_content=neon) with the operator installed in your cluster
-- The `signadot` CLI installed and authenticated
+## 1. Create the Neon database
 
-## Baseline Environment
-
-We'll set up a users microservice connected to a Neon database, then demonstrate how sandboxes can get isolated database branches.
-
-### Step 1: Clone the Example Repository
-
-The example repository contains a pre-built users microservice and all necessary Kubernetes manifests:
+Clone this repository, create a Neon project, and load the `users` table with three seed rows:
 
 ```bash
-mkdir -p ~/git/signadot/
-cd ~/git/signadot/
 git clone https://github.com/signadot/examples.git
 cd examples/neon-branching-tutorial
-```
-
-### Step 2: Set Up the Neon Database
-
-Create a Neon project:
-
-```bash
 neonctl projects create --name users-demo
 ```
-![Create a Neon project](./images/img-001.png)
 
-Note the project ID from the output (e.g., `sparkling-queen-66410086`). You'll need it throughout this tutorial.
+```
+Project
+ID          crimson-sea-96670576
+Name        users-demo
+Region ID   aws-us-west-2
+Created At  2026-12-02T07:08:14Z
 
-Retrieve the connection string and create the schema:
-
-```bash
-neonctl connection-string main \
-  --project-id <your-project-id> \
-  --database-name neondb
+Connection URIs
+Connection URI
+postgresql://neondb_owner:****@ep-wild-frog-bfxh4ope.c-5.us-west-2.aws.neon.tech/neondb?sslmode=require
 ```
 
-Connect to the database and run the schema file:
+Save the project's ID and the `main` branch's connection string, then run
+[`schema.sql`](schema.sql):
 
 ```bash
-psql "<connection-string>" -f schema.sql
+export NEON_PROJECT_ID=crimson-sea-96670576   # your project's ID
+export DATABASE_URL=$(neonctl connection-string main --project-id $NEON_PROJECT_ID --database-name neondb)
+psql "$DATABASE_URL" -f schema.sql
 ```
 
-The `schema.sql` file creates a `users` table and inserts three seed records. Every sandbox branch will inherit this data.
+```
+CREATE TABLE
+INSERT 0 3
+```
 
-Generate an API key for the Resource Plugin:
+Run the remaining steps in this same shell: they use `$NEON_PROJECT_ID` and `$DATABASE_URL`.
 
-1. Go to the [Neon Console](https://console.neon.tech/)
-2. Navigate to **Account Settings > Personal API keys**
-3. Click **Create new API key** and save it securely
+## 2. Deploy the users service
 
-### Step 3: Deploy to Minikube
-
-Start minikube and build the demo image:
+Build the `users-service` image so that your cluster can run it. On minikube, point Docker at
+minikube's daemon first:
 
 ```bash
-minikube start
-
-eval $(minikube docker-env)
+eval $(minikube docker-env)   # minikube only
 make build
+kind load docker-image signadot/neon-demo-users:latest --name <kind-cluster>   # kind only
 ```
 
-Create the required secrets:
+On any other cluster, push the image to a registry your cluster can pull from, and set `image`
+and `imagePullPolicy` in [`k8s/deployment.yaml`](k8s/deployment.yaml).
+
+Store `main`'s connection string in a Secret for the baseline service, and deploy it:
 
 ```bash
-make setup-db-secret      # Enter your Neon connection string when prompted
-make setup-neon-secret    # Enter your Neon API key when prompted
-```
-
-Deploy the baseline service:
-
-```bash
+make setup-db-secret   # reads $DATABASE_URL
 make deploy
-```
-
-Verify the deployment:
-
-```bash
+kubectl rollout status deploy/users-service
 kubectl get pods -l app=users-service
 ```
-![Verify the deployment](./images/img-002.png)
 
-You should see pods in `Running` state with `2/2` containers (the service plus the Signadot routing sidecar).
-
-### Step 4: Install the Resource Plugin
-
-The Resource Plugin bridges Signadot and Neon. Take a look at `neon-branch-plugin.yaml`:
-
-```yaml
-name: neon-branch
-spec:
-  description: Creates and deletes Neon database branches for sandbox isolation
-  
-  runner:
-    image: node:20-alpine
-    namespace: signadot
-    podTemplateOverlay: |
-      spec:
-        containers:
-          - name: main
-            env:
-              - name: NEON_API_KEY
-                valueFrom:
-                  secretKeyRef:
-                    name: neon-api-credentials
-                    key: NEON_API_KEY
-
-  create:
-    - name: createbranch
-      inputs:
-        - name: project-id
-          valueFromSandbox: true
-          as:
-            env: NEON_PROJECT_ID
-        - name: parent-branch
-          valueFromSandbox: true
-          as:
-            env: PARENT_BRANCH
-        - name: database-name
-          valueFromSandbox: true
-          as:
-            env: DATABASE_NAME
-      script: |
-        #!/bin/sh
-        set -e
-        npm install -g neonctl
-
-        SAFE_NAME=$(echo "${SIGNADOT_SANDBOX_NAME}" | tr -d '-')
-        BRANCH_NAME="sandbox${SAFE_NAME}"
-
-        neonctl branches create \
-          --project-id "${NEON_PROJECT_ID}" \
-          --name "${BRANCH_NAME}" \
-          --parent "${PARENT_BRANCH}" \
-          --output json > /tmp/branch-output.json
-
-        BRANCH_ID=$(cat /tmp/branch-output.json | grep -o '"id":"[^"]*"' | head -1 | cut -d'"' -f4)
-
-        CONNECTION_STRING=$(neonctl connection-string "${BRANCH_NAME}" \
-          --project-id "${NEON_PROJECT_ID}" \
-          --database-name "${DATABASE_NAME}")
-
-        mkdir -p /outputs
-        echo -n "${BRANCH_NAME}" > /outputs/branch-name
-        echo -n "${BRANCH_ID}" > /outputs/branch-id
-        echo -n "${CONNECTION_STRING}" > /outputs/connection-string
-
-      outputs:
-        - name: branch-name
-          valueFromPath: /outputs/branch-name
-        - name: branch-id
-          valueFromPath: /outputs/branch-id
-        - name: connection-string
-          valueFromPath: /outputs/connection-string
-
-  delete:
-    - name: deletebranch
-      inputs:
-        - name: project-id
-          valueFromSandbox: true
-          as:
-            env: NEON_PROJECT_ID
-        - name: branch-name
-          valueFromStep:
-            name: createbranch
-            output: branch-name
-          as:
-            env: BRANCH_NAME
-      script: |
-        #!/bin/sh
-        set -e
-        npm install -g neonctl
-        neonctl branches delete "${BRANCH_NAME}" --project-id "${NEON_PROJECT_ID}"
+```
+deployment "users-service" successfully rolled out
+NAME                             READY   STATUS    RESTARTS   AGE
+users-service-768fc8f889-vz56x   2/2     Running   0          14s
 ```
 
-The plugin has three main sections:
+The pod has two containers: the service, and the Signadot sidecar that routes sandbox requests.
 
-- **runner**: Uses `node:20-alpine` with the Neon API key injected via `podTemplateOverlay`. The runner executes in the `signadot` namespace where the API key secret exists.
-- **create**: Installs `neonctl`, creates a branch named after the sandbox, retrieves the connection string, and exposes it as an output. The script sanitizes the sandbox name by removing hyphens since Neon branch names work best with alphanumeric characters.
-- **delete**: Reads the branch name from the create step's output (using `valueFromStep`) and deletes it.
+## 3. Install the resource plugin
 
-Apply the plugin:
+The `neon-branch` plugin runs in the `signadot` namespace and reads your Neon API key from a
+Secret named `neon-api-credentials` there. Create the Secret, clone
+[signadot/plugins](https://github.com/signadot/plugins) next to this repository, and install the
+plugin:
 
 ```bash
-signadot resourceplugin apply -f neon-branch-plugin.yaml
+export NEON_API_KEY=<your-neon-api-key>
+make setup-neon-secret   # reads $NEON_API_KEY
+
+git clone https://github.com/signadot/plugins.git ../../signadot-plugins
+signadot resourceplugin apply -f ../../signadot-plugins/neon/plugin.yaml
 ```
 
-### Step 5: Configure the Sandbox Specification
+```
+Created resource plugin neon-branch@0.0.0
+```
 
-The sandbox spec ties everything together. Review `users-sandbox.yaml`:
+## 4. Create a sandbox with its own branch
+
+[`users-sandbox.yaml`](users-sandbox.yaml) requests a branch of `main` from the plugin and gives
+its connection string to the forked `users-service`:
 
 ```yaml
-name: "@{sandbox-name}"
-spec:
-  description: "Users service sandbox with isolated Neon database branch"
-  cluster: "@{cluster}"
+resources:
+  - name: usersDb
+    plugin: neon-branch
+    params:
+      project-id: "@{neon-project-id}"
+      parent-branch: "main"
+      database-name: "neondb"
 
-  resources:
-    - name: usersDb
-      plugin: neon-branch
-      params:
-        project-id: "@{neon-project-id}"
-        parent-branch: "main"
-        database-name: "neondb"
-
-  forks:
-    - forkOf:
-        kind: Deployment
-        namespace: default
-        name: users-service
-      customizations:
-        env:
-          - name: DATABASE_URL
-            valueFrom:
-              resource:
-                name: usersDb
-                outputKey: createbranch.connection-string
-
-  defaultRouteGroup:
-    endpoints:
-      - name: users-api
-        target: http://users-service.default.svc:3000
+forks:
+  - forkOf:
+      kind: Deployment
+      namespace: default
+      name: users-service
+    customizations:
+      env:
+        - name: DATABASE_URL
+          valueFrom:
+            resource:
+              name: usersDb
+              outputKey: createbranch.connection-string
 ```
 
-The key sections:
-
-- **resources**: Invokes the `neon-branch` plugin with project parameters passed at apply time.
-- **forks**: Creates a copy of the `users-service` Deployment with the `DATABASE_URL` overridden. The `valueFrom.resource` field references the plugin output directly using the format `<step-name>.<output-name>`. No intermediate Kubernetes Secret is required.
-- **defaultRouteGroup**: Creates a preview URL for accessing the sandboxed service.
-
-## Using Sandboxes
-
-Create a sandbox with an isolated database branch:
+Create the sandbox, replacing `my-cluster` with your cluster's name from `signadot cluster list`:
 
 ```bash
 signadot sandbox apply -f users-sandbox.yaml \
-  --set sandbox-name=my-feature \
-  --set cluster=<your-cluster-name> \
-  --set neon-project-id=<your-project-id>
+  --set sandbox-name=my-feature --set cluster=my-cluster --set neon-project-id=$NEON_PROJECT_ID
 ```
 
-### Verify Branch Creation
+```
+Created sandbox "my-feature" (routing key: t61grtq098kp4) in cluster "my-cluster".
 
-Check the Neon branches:
+Waiting (up to --wait-timeout=3m0s) for sandbox to be ready...
+✓ Sandbox status: Ready: All desired workloads are available.
 
-```bash
-neonctl branches list --project-id <your-project-id>
+Dashboard page: https://app.signadot.com/sandbox/name/my-feature
+
+SANDBOX ENDPOINT   TYPE   URL
+users-api          host   https://users-api--my-feature.preview.signadot.com
+
+The sandbox "my-feature" was applied and is ready.
 ```
 
-![Check the Neon branches](./images/img-003.png)
-
-You should see both `main` and `sandboxmyfeature` branches.
-
-### Test Data Isolation
-
-Query the sandbox endpoint to see the inherited seed data:
+The project now has a branch for the sandbox:
 
 ```bash
-curl -H "signadot-api-key: <your-api-key>" \
-  "https://users-api--my-feature.preview.signadot.com/users"
+neonctl branches list --project-id $NEON_PROJECT_ID
 ```
 
-![Query the sandbox](./images/img-004.png)
+```
+Name                                       ID                       Current State  Created At
+signadot/my-feature/usersDb-t61grtq098kp4  br-curly-cell-bf79z885   ready          2026-12-02T07:31:55Z
+[default] main                             br-calm-flower-bfjr4873  ready          2026-12-02T07:08:14Z
+```
 
-Create a test user in the sandbox:
+The plugin's create step logs what it did and how long it took:
 
 ```bash
-curl -X POST \
-  -H "signadot-api-key: <your-api-key>" \
-  -H "Content-Type: application/json" \
+signadot logs --sandbox my-feature --resource usersDb --step createbranch -c main | grep -E '^(Created|Branch|neon-branch)'
+```
+
+```
+Created branch signadot/my-feature/usersDb-t61grtq098kp4 (br-curly-cell-bf79z885) from main
+Branch ready: database neondb, role neondb_owner, host ep-wild-wildflower-bf435ln7.c-5.us-west-2.aws.neon.tech
+neon-branch timing: implementation=neon-api step=createbranch total=2.4s install=0.0s neon=2.4s
+```
+
+## 5. Write test data through the sandbox
+
+The sandbox's preview URL sends requests to its `users-service`, which reads the branch. List the
+users, then add one:
+
+```bash
+export API_KEY=<your-signadot-api-key>
+curl -s -H "signadot-api-key: $API_KEY" https://users-api--my-feature.preview.signadot.com/users | jq -c '.[] | {id, name}'
+
+curl -s -X POST -H "signadot-api-key: $API_KEY" -H 'Content-Type: application/json' \
   -d '{"name": "Sandbox User", "email": "sandbox@test.example"}' \
-  "https://users-api--my-feature.preview.signadot.com/users"
+  https://users-api--my-feature.preview.signadot.com/users | jq -c '{id, name, email}'
 ```
 
-![Create a test user](./images/img-005.png)
+```
+{"id":1,"name":"Alice Johnson"}
+{"id":2,"name":"Bob Smith"}
+{"id":3,"name":"Carol Williams"}
+{"id":4,"name":"Sandbox User","email":"sandbox@test.example"}
+```
 
-Verify the main branch remains unaffected:
+The branch started with `main`'s three users, and the new user went into the branch.
+
+## 6. Check that `main` didn't change
+
+Query `main` for the new user:
 
 ```bash
-neonctl connection-string main --project-id <your-project-id> --database-name neondb
-psql "<connection-string>" -c "SELECT * FROM users WHERE email = 'sandbox@test.example';"
+psql "$DATABASE_URL" -c "SELECT * FROM users WHERE email = 'sandbox@test.example';"
 ```
 
-![Verify the main branch](./images/img-006.png)
+```
+ id | name | email | created_at
+----+------+-------+------------
+(0 rows)
+```
 
-The query returns zero rows. The sandbox user exists only in the branch.
+The baseline service, and every other sandbox, still sees three users. The user exists only in
+the sandbox's branch:
 
-### Cleanup
+```bash
+BRANCH=$(neonctl branches list --project-id $NEON_PROJECT_ID -o json |
+  jq -r '.[] | select(.name | startswith("signadot/my-feature/")) | .name')
+psql "$(neonctl connection-string "$BRANCH" --project-id $NEON_PROJECT_ID --database-name neondb)" \
+  -c "SELECT id, name, email FROM users ORDER BY id;"
+```
 
-Delete the sandbox:
+```
+ id |      name      |        email
+----+----------------+----------------------
+  1 | Alice Johnson  | alice@example.com
+  2 | Bob Smith      | bob@example.com
+  3 | Carol Williams | carol@example.com
+  4 | Sandbox User   | sandbox@test.example
+(4 rows)
+```
+
+## 7. Delete the sandbox
 
 ```bash
 signadot sandbox delete my-feature
+neonctl branches list --project-id $NEON_PROJECT_ID
 ```
 
-The Resource Plugin's delete workflow automatically removes the Neon branch:
+```
+Deleted sandbox "my-feature".
+
+Waiting (up to --wait-timeout=5m0s) for sandbox to finish terminating...
+✓ Sandbox status: Terminated
+Name            ID                       Current State  Created At
+[default] main  br-calm-flower-bfjr4873  ready          2026-12-02T07:08:14Z
+```
+
+The plugin's delete step deleted the branch. Only `main` is left, unchanged.
+
+## 8. Optional: compare the neonctl implementation
+
+Every create step logs a `neon-branch timing:` line, like the one in step 4. To compare the two
+implementations on your cluster, publish the neonctl one next to the Neon API one under its own
+version, and create one sandbox with each:
 
 ```bash
-neonctl branches list --project-id <your-project-id>
+PLUGIN_DIR=../../signadot-plugins/neon
+sed 's/^name: neon-branch$/name: neon-branch@0.0.0-neonctl/' $PLUGIN_DIR/plugin-neonctl.yaml > $PLUGIN_DIR/plugin-neonctl-compare.yaml
+signadot resourceplugin apply -f $PLUGIN_DIR/plugin-neonctl-compare.yaml
+
+signadot sandbox apply -f users-sandbox.yaml \
+  --set sandbox-name=compare-api --set cluster=my-cluster --set neon-project-id=$NEON_PROJECT_ID
+signadot sandbox apply -f users-sandbox-neonctl.yaml \
+  --set sandbox-name=compare-neonctl --set cluster=my-cluster --set neon-project-id=$NEON_PROJECT_ID
 ```
 
-![Verify cleanup](./images/img-007.png)
+`0.0.0-neonctl` is a prerelease of `0.0.0`, so it sorts below it: `users-sandbox.yaml`, which asks
+for plain `neon-branch`, still gets the Neon API implementation, and
+[`users-sandbox-neonctl.yaml`](users-sandbox-neonctl.yaml) pins `neon-branch@0.0.0-neonctl`. The plugin's
+[`compare-timing.sh`](https://github.com/signadot/plugins/blob/main/neon/compare-timing.sh) reads the timing line from each
+sandbox's create step:
 
-Only the `main` branch remains.
+```bash
+$PLUGIN_DIR/compare-timing.sh compare-api compare-neonctl
+```
 
-## Conclusion
+```
+SANDBOX                      RESOURCE     IMPLEMENTATION     TOTAL  INSTALL     NEON
+compare-api                  usersDb      neon-api            2.9s     0.0s     2.9s
+compare-neonctl              usersDb      neonctl            12.2s     8.3s     4.0s
 
-Each Signadot Sandbox now gets its own forked microservice pods and its own isolated Neon database branch. The Resource Plugin handles the entire lifecycle: creating branches on sandbox creation, exposing connection strings through built-in outputs, and cleaning them up on deletion. Test data cannot leak between sandboxes, and schema migrations in one branch cannot break tests in another.
+neon-api: median create step   2.9s over 1 run(s)
+neonctl:  median create step  12.2s over 1 run(s)
 
-The cost efficiency makes this practical for everyday use. Neon branches use copy-on-write storage, so you only pay for data that changes. Signadot sandboxes share baseline cluster resources. Branch creation and teardown complete in seconds. Every developer gets an isolated app and database for every pull request.
+The Neon API implementation was 4.2x faster: 9.3s less per sandbox.
+```
+
+The neonctl implementation spent 8.3s installing `neonctl` from npm. Its calls to Neon took 4.0s,
+against 2.9s for the Neon API implementation, which also waits for the branch's compute to start.
+The two sandboxes were ready in 18s and 27s. Without arguments, `compare-timing.sh` reads every
+sandbox that uses the plugin, so you can run it on your team's sandboxes too.
+
+Delete the two sandboxes and the extra plugin version:
+
+```bash
+signadot sandbox delete compare-api
+signadot sandbox delete compare-neonctl
+signadot resourceplugin delete neon-branch@0.0.0-neonctl
+```
+
+## FAQ
+
+### How do I give every pull request its own Neon database?
+
+Create a Signadot sandbox for the pull request that requests the `neon-branch` plugin under
+`resources`, and map `createbranch.connection-string` to the forked service's database setting,
+as [`users-sandbox.yaml`](users-sandbox.yaml) does. In CI, also set the fork's image to the pull
+request's image. Each sandbox gets its own Neon branch, and the branch is deleted with the
+sandbox.
+
+### Does a Neon branch copy the database?
+
+No. A branch shares its parent's storage, copy-on-write, so it is ready in seconds whatever the
+database's size, and it stores only the data the sandbox changes.
+
+### Can a test in the sandbox change the shared database?
+
+No. The forked service connects to its branch, and writes, deletes and schema migrations on a
+branch never reach `main`. The baseline service keeps using `main`.
+
+### What happens to the branch when the sandbox is deleted?
+
+The plugin's delete step deletes it, including when the sandbox's `ttl` expires, so no branch is
+left behind and you need no cleanup script.
+
+### Does Neon need the sandbox's routing key?
+
+No. Signadot routes requests for the sandbox to the forked `users-service`, and that service
+connects to its branch through `DATABASE_URL`. The routing key never reaches Neon.
+
+### How do I use this with my own service?
+
+Install the plugin as its [README](https://github.com/signadot/plugins/tree/main/neon#installation)
+describes, set the sandbox's `project-id` and `database-name` to your project and database, and
+map the plugin's `createbranch.connection-string` output to the environment variable your
+service reads its connection string from. If it reads `PGHOST` and friends instead, map
+`createbranch.host` to `PGHOST`: a branch keeps the parent's roles and passwords.
+
+## Clean up
+
+```bash
+signadot resourceplugin delete neon-branch
+make clean
+kubectl delete secret users-db-credentials
+kubectl -n signadot delete secret neon-api-credentials
+neonctl projects delete $NEON_PROJECT_ID
+```
 
 ## Next steps
 
+- [Neon branch plugin](https://github.com/signadot/plugins/tree/main/neon): the plugin's parameters, outputs, limitations and install steps for your own Neon project.
 - [Neon Database Branching for Every Sandbox](https://www.signadot.com/docs/tutorials/neon-database-branching?utm_source=github&utm_medium=readme&utm_campaign=examples&utm_content=neon): the full tutorial for this example.
-- [Database tutorials](https://www.signadot.com/docs/tutorials/databases?utm_source=github&utm_medium=readme&utm_campaign=examples&utm_content=neon): branch a database for each sandbox, and test schema changes.
+- [Database tutorials](https://www.signadot.com/docs/tutorials/databases?utm_source=github&utm_medium=readme&utm_campaign=examples&utm_content=neon): more ways to give each sandbox its own database, and to test schema changes.
+- [Resource plugins](https://www.signadot.com/docs/reference/resource-plugins?utm_source=github&utm_medium=readme&utm_campaign=examples&utm_content=neon): the spec that resource plugins follow.
 - New to Signadot? [Create a free account](https://www.signadot.com/signup/?utm_source=github&utm_medium=readme&utm_campaign=examples&utm_content=neon) (no credit card), then try it on your own services.
 - Questions? Ask in the [Signadot community Slack](https://join.slack.com/t/signadotcommunity/shared_invite/zt-1estxm8pv-qfiaNfiFFCaW~eUlXsVoEQ).
