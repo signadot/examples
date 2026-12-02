@@ -5,5 +5,5 @@ spec:
   match:
     any:
     - label:
-        key: app
-        value: sns-sqs-fanout-sandbox
+        key: group
+        value: sqs-producer-consumer

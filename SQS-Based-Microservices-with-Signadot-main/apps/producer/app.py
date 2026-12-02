@@ -23,7 +23,7 @@ app = FastAPI()
 
 SQS_QUEUE_URL = os.environ.get("SQS_QUEUE_URL", "")
 SNS_TOPIC_ARN = os.environ.get("SNS_TOPIC_ARN", "")
-SNS_FANOUT_PUBLISH = os.environ.get("SNS_FANOUT_PUBLISH", None)
+PUBLISH_TO_SNS = os.environ.get("PUBLISH_TO_SNS", None)
 
 # --- Logging ---
 logger = get_logger(__name__)
@@ -45,7 +45,7 @@ async def produce_message(message: ProduceMessage, request: Request):
 
         event_description = (
             'Sending produce request to SNS topic'
-            if SNS_FANOUT_PUBLISH
+            if PUBLISH_TO_SNS
             else 'Sending produce request to SQS queue'
         )        
 
@@ -59,7 +59,7 @@ async def produce_message(message: ProduceMessage, request: Request):
             logger.error(f"Failed to register event: {e}")
             # Not re-throwing, as the original code just logs the error and continues.
 
-        if SNS_FANOUT_PUBLISH:
+        if PUBLISH_TO_SNS:
             # Publish message to SNS topic
             logger.info(f"Publishing message to SNS topic: {SNS_TOPIC_ARN}")
             response = sns_client.publish(
