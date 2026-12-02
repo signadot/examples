@@ -1,0 +1,40 @@
+# Same as users-sandbox.yaml, but pinned to the neonctl implementation of the
+# neon-branch plugin, published as neon-branch@0.0.0-neonctl. Used to compare
+# the two implementations: see step 8 of README.md.
+name: "@{sandbox-name}"
+spec:
+  description: "Users service sandbox with a Neon branch from the neonctl plugin implementation"
+  cluster: "@{cluster}"
+
+  labels:
+    team: platform
+    service: users-service
+
+  resources:
+    # A Neon branch for this sandbox, from the neon-branch resource plugin:
+    # https://github.com/signadot/plugins/tree/main/neon
+    - name: usersDb
+      plugin: neon-branch@0.0.0-neonctl
+      params:
+        project-id: "@{neon-project-id}"
+        parent-branch: "main"
+        database-name: "neondb"
+
+  forks:
+    - forkOf:
+        kind: Deployment
+        namespace: default
+        name: users-service
+      customizations:
+        env:
+          # The forked users-service connects to the branch instead of main.
+          - name: DATABASE_URL
+            valueFrom:
+              resource:
+                name: usersDb
+                outputKey: createbranch.connection-string
+
+  defaultRouteGroup:
+    endpoints:
+      - name: users-api
+        target: http://users-service.default.svc:3000
